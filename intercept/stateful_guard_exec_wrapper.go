@@ -109,7 +109,7 @@ func parallelNextOperand(opt string) parallelOperand {
 // command is tested, so a quoted pattern that merely mentions the wrapper, and a
 // read-only child, both stay reads.
 func mutatingThroughExecWrapper(cmd string) bool {
-	_, mutating := execWrapperHTTPAction(cmd)
+	_, mutating, _ := execWrapperHTTPAction(cmd)
 	return mutating
 }
 
@@ -121,8 +121,12 @@ func mutatingThroughExecWrapper(cmd string) bool {
 // completed read with no baseline to record. Hosts are therefore
 // kept whether or not the child mutates. Every segment and child
 // is read, not just until the first mutation, so a later child
-// destination is not dropped behind an earlier one.
-func execWrapperHTTPAction(cmd string) (hosts []string, mutating bool) {
+// destination is not dropped behind an earlier one. excluded reports
+// that a child invocation was deliberately left out of host
+// collection, an offline preview or the like, so a caller scanning
+// the raw command text for hosts would put that destination back:
+// the filtered host list is the verdict then.
+func execWrapperHTTPAction(cmd string) (hosts []string, mutating bool, excluded bool) {
 	for _, seg := range shellSegments(cmd) {
 		words := wrapperWords(seg)
 		if len(words) == 0 {
@@ -141,15 +145,18 @@ func execWrapperHTTPAction(cmd string) (hosts []string, mutating bool) {
 				children = parallelChildren(r.rest)
 			}
 			for _, child := range children {
-				childHosts, childMutating := childHTTPAction(child)
+				childHosts, childMutating, childExcluded := childHTTPAction(child)
 				hosts = append(hosts, childHosts...)
 				if childMutating {
 					mutating = true
 				}
+				if childExcluded {
+					excluded = true
+				}
 			}
 		}
 	}
-	return hosts, mutating
+	return hosts, mutating, excluded
 }
 
 // wrapperWords reads a segment as literal words, the shape unwrapReadings
@@ -471,7 +478,7 @@ func dropSubstPlaceholders(words []callWord) []callWord {
 // request, with the destinations its classification decodes. Only a known HTTP
 // client or script interpreter is interpreted, so `-exec echo curl -d …` stays
 // a read: the words are arguments to echo, not a request.
-func childHTTPAction(words []callWord) (hosts []string, mutating bool) {
+func childHTTPAction(words []callWord) (hosts []string, mutating bool, excluded bool) {
 	readings, incomplete := unwrapReadings(words)
 	if incomplete {
 		mutating = true
@@ -493,13 +500,16 @@ func childHTTPAction(words []callWord) (hosts []string, mutating bool) {
 		mutating = true
 	}
 	for _, r := range readings {
-		readingHosts, readingMutating := childProgramHTTPAction(r, words)
+		readingHosts, readingMutating, readingExcluded := childProgramHTTPAction(r, words)
 		hosts = append(hosts, readingHosts...)
 		if readingMutating {
 			mutating = true
 		}
+		if readingExcluded {
+			excluded = true
+		}
 	}
-	return hosts, mutating
+	return hosts, mutating, excluded
 }
 
 // childProgramHTTPAction is childHTTPAction for one reading of words. The
@@ -507,7 +517,7 @@ func childHTTPAction(words []callWord) (hosts []string, mutating bool) {
 // command: it is the sh -c line the launcher runs, which the original
 // words never spell out, and its rendered text carries the child's flags
 // without the launcher's own option values.
-func childProgramHTTPAction(r wrappedCommand, words []callWord) (hosts []string, mutating bool) {
+func childProgramHTTPAction(r wrappedCommand, words []callWord) (hosts []string, mutating bool, excluded bool) {
 	prog, rest := r.prog, r.rest
 	p := strings.ToLower(wrapperProgramBase(prog))
 	if isScriptInterpreter(p) {
@@ -522,7 +532,7 @@ func childProgramHTTPAction(r wrappedCommand, words []callWord) (hosts []string,
 				})
 			}
 		}
-		return hosts, mutating
+		return hosts, mutating, false
 	}
 	if isShellWrapper(p) || p == "sh" || p == "bash" || p == "dash" || p == "zsh" || p == "ksh" {
 		// A shell child runs its -c payload: classify that, not the shell text.
@@ -542,7 +552,9 @@ func childProgramHTTPAction(r wrappedCommand, words []callWord) (hosts []string,
 				// A skipped invocation keeps the filtered child
 				// list as the verdict instead of the raw text.
 				hosts = append(hosts, subHosts...)
-				if !subSkipped {
+				if subSkipped {
+					excluded = true
+				} else {
 					extractHostsFromText(payload, func(h string) {
 						hosts = append(hosts, h)
 					})
@@ -573,12 +585,21 @@ func childProgramHTTPAction(r wrappedCommand, words []callWord) (hosts []string,
 							mutating = true
 						}
 						hosts = append(hosts, subHosts...)
-						if !subSkipped {
+						if subSkipped {
+							excluded = true
+						} else {
 							extractHostsFromText(inner, func(h string) {
 								hosts = append(hosts, h)
 							})
 						}
-					} else if textMatchesMutatingHTTP(inner) {
+					} else if textMatchesMutatingHTTP(inner) && firstWordRunsHTTP(inner) {
+						// The decoded text does not parse, as
+						// with an unclosed quote. The text
+						// patterns are only a fallback for a
+						// command that could send a request:
+						// printed text whose first word is
+						// echo or the like stays a read,
+						// however request-like the rest reads.
 						mutating = true
 						extractHostsFromText(inner, func(h string) {
 							hosts = append(hosts, h)
@@ -587,17 +608,17 @@ func childProgramHTTPAction(r wrappedCommand, words []callWord) (hosts []string,
 				}
 				continue
 			}
-			if textMatchesMutatingHTTP(payload) {
+			if textMatchesMutatingHTTP(payload) && firstWordRunsHTTP(payload) {
 				mutating = true
 				extractHostsFromText(payload, func(h string) {
 					hosts = append(hosts, h)
 				})
 			}
 		}
-		return hosts, mutating
+		return hosts, mutating, excluded
 	}
 	if !httpClientProgs[p] && p != "post" && p != "put" && p != "delete" {
-		return nil, false
+		return nil, false, false
 	}
 	child := r.text
 	if child == "" {
@@ -631,7 +652,40 @@ func childProgramHTTPAction(r wrappedCommand, words []callWord) (hosts []string,
 			hosts = append(hosts, h)
 		})
 	}
-	return hosts, mutating
+	return hosts, mutating, skipped && !mutating
+}
+
+// firstWordRunsHTTP reports whether the first word of a command line
+// is a program that can send a request itself or run a command that
+// does: an HTTP client, a shell, a script interpreter, a wrapper, or
+// a launcher. Printed text fails this test at its first word.
+func firstWordRunsHTTP(text string) bool {
+	fields := wrapperWords(strings.TrimSpace(text))
+	decoded := ""
+	for i := 0; i < len(fields); {
+		var next int
+		decoded, _, next = shellWordAt(fields, i)
+		if !hasAssignPrefix(decoded) || next >= len(fields) {
+			break
+		}
+		i = next
+	}
+	if decoded == "" {
+		return false
+	}
+	prog := strings.ToLower(wrapperProgramBase(decoded))
+	if httpClientProgs[prog] || isShellWrapper(prog) || isScriptInterpreter(prog) {
+		return true
+	}
+	if _, ok := wrapperSpecs[prog]; ok {
+		return true
+	}
+	switch prog {
+	case "find", "parallel", "tmux", "bwrap", "su", "runuser", "script",
+		"sg", "watch", "ssh", "gdb", "make", "adb", "xargs":
+		return true
+	}
+	return false
 }
 
 // decodedShellWordText returns a payload whose first shell word still

@@ -1594,7 +1594,8 @@ func readingHTTPAction(r wrappedCommand, shallow string, stmt *syntax.Stmt, dept
 		// The exec child may itself be a launcher whose decoded
 		// destination appears in neither the statement nor this
 		// reading's rendered text as a URL.
-		return execWrapperHTTPAction(shallow)
+		hosts, mutating, _ := execWrapperHTTPAction(shallow)
+		return hosts, mutating
 	}
 	return nil, commandMatchesMutatingHTTP(r.prog, r.rest, shallow, stmt, depth)
 }
@@ -3436,6 +3437,7 @@ func classifyShellCommand(cmd string, depth int) (hosts []string, mutating bool,
 		if readings[0].text != "" {
 			mutationText = readings[0].text
 		}
+		execExcluded := false
 		if base := strings.ToLower(wrapperProgramBase(prog)); base == "find" || base == "parallel" {
 			// The exec child may be a launcher whose decoded
 			// destination the statement text never names
@@ -3443,9 +3445,18 @@ func classifyShellCommand(cmd string, depth int) (hosts []string, mutating bool,
 			// the child classification, on the same rendered
 			// text commandMatchesMutatingHTTP reads. A
 			// read-only child keeps its host too, so the
-			// completed read can record its baseline.
-			hosts, _ := execWrapperHTTPAction(renderStmtSubst(stmt, substPlaceholder))
+			// completed read can record its baseline. A child
+			// invocation the classification deliberately
+			// excluded, an offline preview through another
+			// exec wrapper, makes the filtered list the
+			// verdict: the statement segment below would put
+			// its destination back.
+			hosts, _, excluded := execWrapperHTTPAction(renderStmtSubst(stmt, substPlaceholder))
 			extraHosts = append(extraHosts, hosts...)
+			if excluded {
+				execExcluded = true
+				skippedNonHTTP = true
+			}
 		}
 		// A direct database connection sends no HTTP request, so like an adb
 		// deeplink it is skipped for host collection: it needs no mutation
@@ -3476,6 +3487,8 @@ func classifyShellCommand(cmd string, depth int) (hosts []string, mutating bool,
 		}
 		if isAssignmentBuiltin(words) {
 			addAssignmentSegments(call, words, stmt)
+		} else if execExcluded {
+			addUses(refs, true, -1)
 		} else {
 			addSegment(shallow, "")
 			addUses(refs, false, -1)
@@ -4152,7 +4165,7 @@ func classifyHTTPActionOther(toolName string, input json.RawMessage, renderedTex
 	if text == "" && len(input) > 0 {
 		text = string(input)
 	}
-	execHosts, execMutating := execWrapperHTTPAction(text)
+	execHosts, execMutating, _ := execWrapperHTTPAction(text)
 	for _, h := range execHosts {
 		addHost(h)
 	}
