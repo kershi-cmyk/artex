@@ -2,7 +2,6 @@ package intercept
 
 import (
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 )
@@ -110,6 +109,18 @@ func parallelNextOperand(opt string) parallelOperand {
 // command is tested, so a quoted pattern that merely mentions the wrapper, and a
 // read-only child, both stay reads.
 func mutatingThroughExecWrapper(cmd string) bool {
+	_, mutating := execWrapperHTTPAction(cmd)
+	return mutating
+}
+
+// execWrapperHTTPAction is mutatingThroughExecWrapper with the
+// destinations the child classification decodes. A launcher child
+// (tmux send-keys hexadecimal bytes) names its host nowhere in the
+// command text, so the verdict alone would leave the mutation with
+// no host to baseline. Every segment and child is read, not just
+// until the first mutation, so a later child destination is not
+// dropped behind an earlier one.
+func execWrapperHTTPAction(cmd string) (hosts []string, mutating bool) {
 	for _, seg := range shellSegments(cmd) {
 		words := wrapperWords(seg)
 		if len(words) == 0 {
@@ -117,7 +128,7 @@ func mutatingThroughExecWrapper(cmd string) bool {
 		}
 		readings, incomplete := unwrapReadings(words)
 		if incomplete {
-			return true
+			mutating = true
 		}
 		for _, r := range readings {
 			var children [][]callWord
@@ -127,12 +138,16 @@ func mutatingThroughExecWrapper(cmd string) bool {
 			case "parallel":
 				children = parallelChildren(r.rest)
 			}
-			if slices.ContainsFunc(children, childMutatesHTTP) {
-				return true
+			for _, child := range children {
+				childHosts, childMutating := childHTTPAction(child)
+				if childMutating {
+					mutating = true
+					hosts = append(hosts, childHosts...)
+				}
 			}
 		}
 	}
-	return false
+	return hosts, mutating
 }
 
 // wrapperWords reads a segment as literal words, the shape unwrapReadings
@@ -450,14 +465,14 @@ func dropSubstPlaceholders(words []callWord) []callWord {
 	return out
 }
 
-// childMutatesHTTP reports whether a wrapper's child command is a mutating HTTP
-// request. Only a known HTTP client or script interpreter is interpreted, so
-// `-exec echo curl -d …` stays a read: the words are arguments to echo, not a
-// request.
-func childMutatesHTTP(words []callWord) bool {
+// childHTTPAction reports whether a wrapper's child command is a mutating HTTP
+// request, with the destinations its classification decodes. Only a known HTTP
+// client or script interpreter is interpreted, so `-exec echo curl -d …` stays
+// a read: the words are arguments to echo, not a request.
+func childHTTPAction(words []callWord) (hosts []string, mutating bool) {
 	readings, incomplete := unwrapReadings(words)
 	if incomplete {
-		return true
+		mutating = true
 	}
 	words = dropSubstPlaceholders(words)
 	for _, r := range readings {
@@ -465,21 +480,32 @@ func childMutatesHTTP(words []callWord) bool {
 		if r.progExpands && (name == "" || name[0] == '$') && textMatchesMutatingHTTP(joinPayloadWords(words, -1)) {
 			// The program is only known when it runs: judge the text, as the
 			// direct path does.
-			return true
+			mutating = true
+			extractHostsFromText(joinPayloadWords(words, -1), func(h string) {
+				hosts = append(hosts, h)
+			})
 		}
 	}
 	readings, incomplete = unwrapReadings(words)
-	return incomplete || slices.ContainsFunc(readings, func(r wrappedCommand) bool {
-		return childProgramMutatesHTTP(r, words)
-	})
+	if incomplete {
+		mutating = true
+	}
+	for _, r := range readings {
+		readingHosts, readingMutating := childProgramHTTPAction(r, words)
+		if readingMutating {
+			mutating = true
+			hosts = append(hosts, readingHosts...)
+		}
+	}
+	return hosts, mutating
 }
 
-// childProgramMutatesHTTP is childMutatesHTTP for one reading of words. The
+// childProgramHTTPAction is childHTTPAction for one reading of words. The
 // reading differs from the original words when a launcher supplied the
 // command: it is the sh -c line the launcher runs, which the original
 // words never spell out, and its rendered text carries the child's flags
 // without the launcher's own option values.
-func childProgramMutatesHTTP(r wrappedCommand, words []callWord) bool {
+func childProgramHTTPAction(r wrappedCommand, words []callWord) (hosts []string, mutating bool) {
 	prog, rest := r.prog, r.rest
 	p := strings.ToLower(wrapperProgramBase(prog))
 	if isScriptInterpreter(p) {
@@ -488,10 +514,13 @@ func childProgramMutatesHTTP(r wrappedCommand, words []callWord) bool {
 		// (-d for debug, -u for unbuffered) are never read as curl's.
 		for _, payload := range interpreterPayloads(p, words) {
 			if scriptPayloadMatchesMutatingHTTP(p, payload, 0) {
-				return true
+				mutating = true
+				extractHostsFromText(payload, func(h string) {
+					hosts = append(hosts, h)
+				})
 			}
 		}
-		return false
+		return hosts, mutating
 	}
 	if isShellWrapper(p) || p == "sh" || p == "bash" || p == "dash" || p == "zsh" || p == "ksh" {
 		// A shell child runs its -c payload: classify that, not the shell text.
@@ -500,9 +529,20 @@ func childProgramMutatesHTTP(r wrappedCommand, words []callWord) bool {
 			payloads = append(payloads, payload)
 		}
 		for _, payload := range payloads {
-			if _, mut, _, ok, _, _ := classifyShellCommand(payload, 1); ok {
+			if subHosts, mut, subSkipped, ok, _, _ := classifyShellCommand(payload, 1); ok {
 				if mut {
-					return true
+					mutating = true
+					hosts = append(hosts, subHosts...)
+					if !subSkipped {
+						// The payload may be decoded
+						// text the command never spells
+						// out; a skipped invocation
+						// keeps the filtered child list
+						// as the verdict instead.
+						extractHostsFromText(payload, func(h string) {
+							hosts = append(hosts, h)
+						})
+					}
 				}
 				// The parse is the verdict: a payload that
 				// only prints a request, echo curl -X POST
@@ -518,25 +558,43 @@ func childProgramMutatesHTTP(r wrappedCommand, words []callWord) bool {
 				// and read it as the command line the
 				// launcher runs, so a quoted POST still
 				// counts and a quoted echo still does not.
-				if inner, quoted := decodedShellWordText(payload); quoted {
-					if _, mut, _, ok, _, _ := classifyShellCommand(inner, 1); ok {
+				// A payload starting with a backslash is
+				// not that shape: \"curl is a command name
+				// with a literal quote in it, the parse
+				// already read it correctly, and decoding
+				// it would invent a request that never
+				// runs.
+				if inner, quoted := decodedShellWordText(payload); quoted && !strings.HasPrefix(payload, `\`) {
+					if subHosts, mut, subSkipped, ok, _, _ := classifyShellCommand(inner, 1); ok {
 						if mut {
-							return true
+							mutating = true
+							hosts = append(hosts, subHosts...)
+							if !subSkipped {
+								extractHostsFromText(inner, func(h string) {
+									hosts = append(hosts, h)
+								})
+							}
 						}
 					} else if textMatchesMutatingHTTP(inner) {
-						return true
+						mutating = true
+						extractHostsFromText(inner, func(h string) {
+							hosts = append(hosts, h)
+						})
 					}
 				}
 				continue
 			}
 			if textMatchesMutatingHTTP(payload) {
-				return true
+				mutating = true
+				extractHostsFromText(payload, func(h string) {
+					hosts = append(hosts, h)
+				})
 			}
 		}
-		return false
+		return hosts, mutating
 	}
 	if !httpClientProgs[p] && p != "post" && p != "put" && p != "delete" {
-		return false
+		return nil, false
 	}
 	child := r.text
 	if child == "" {
@@ -546,10 +604,24 @@ func childProgramMutatesHTTP(r wrappedCommand, words []callWord) bool {
 		}
 		child = strings.Join(text, " ")
 	}
-	if _, mut, _, ok, _, _ := classifyShellCommand(child, 1); ok {
-		return mut
+	if subHosts, mut, _, ok, _, _ := classifyShellCommand(child, 1); ok {
+		mutating = mut
+		hosts = append(hosts, subHosts...)
+	} else if textMatchesMutatingHTTP(child) {
+		mutating = true
 	}
-	return textMatchesMutatingHTTP(child)
+	// An attached body value with a space or an expansion is quoted
+	// or prefixed in the rendered child text, where the text
+	// patterns cannot see the option; the reading argv spells it.
+	if argvBodyOptionMutating(p, rest) {
+		mutating = true
+	}
+	if mutating {
+		extractHostsFromText(child, func(h string) {
+			hosts = append(hosts, h)
+		})
+	}
+	return hosts, mutating
 }
 
 // decodedShellWordText returns a payload whose first shell word still
