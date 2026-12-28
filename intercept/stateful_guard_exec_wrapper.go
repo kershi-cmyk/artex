@@ -427,8 +427,67 @@ func childMutatesHTTP(words []callWord) bool {
 	}
 	readings, incomplete = unwrapReadings(words)
 	return incomplete || slices.ContainsFunc(readings, func(r wrappedCommand) bool {
+		// A command-text program (ssh, gdb, make) converts to the
+		// sh -c line it runs, which the original words never spell
+		// out, so classify that payload rather than searching the
+		// child words for a -c they do not carry.
+		if payload, ok := extractShellDashCPayload(r.prog, r.rest); ok {
+			if _, mut, _, parsed, _, _ := classifyShellCommand(payload, 1); parsed {
+				if mut {
+					return true
+				}
+				// The one shape the parse cannot read is a
+				// payload that is a single quoted word, how a
+				// quoted remote command arrives here after the
+				// word splitter: it parses as one command name
+				// with spaces. Read the quoted text as the
+				// command line the program runs, so a quoted
+				// POST counts and a quoted echo does not.
+				if inner, quoted := unquotedCommandText(payload); quoted {
+					if _, mut, _, parsed, _, _ := classifyShellCommand(inner, 1); parsed {
+						if mut {
+							return true
+						}
+					} else if textMatchesMutatingHTTP(inner) {
+						return true
+					}
+				}
+			} else if textMatchesMutatingHTTP(payload) {
+				return true
+			}
+		}
 		return childProgramMutatesHTTP(r.prog, words)
 	})
+}
+
+// unquotedCommandText returns a payload that starts with a quoted word read
+// as a command line: the quoted text, then whatever follows it. It is false
+// when the payload does not start with a closed quoted word.
+func unquotedCommandText(payload string) (string, bool) {
+	trimmed := strings.TrimSpace(payload)
+	if len(trimmed) < 2 {
+		return "", false
+	}
+	quote := trimmed[0]
+	if quote != '\'' && quote != '"' {
+		return "", false
+	}
+	for i := 1; i < len(trimmed); i++ {
+		if trimmed[i] != quote {
+			continue
+		}
+		if quote == '"' {
+			esc := 0
+			for k := i - 1; k >= 0 && trimmed[k] == '\\'; k-- {
+				esc++
+			}
+			if esc%2 == 1 {
+				continue
+			}
+		}
+		return trimmed[1:i] + trimmed[i+1:], true
+	}
+	return "", false
 }
 
 // childProgramMutatesHTTP is childMutatesHTTP for one reading of words, in which

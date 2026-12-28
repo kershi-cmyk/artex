@@ -1951,6 +1951,15 @@ func unwrapWrapperWords(words []callWord) (cmd wrappedCommand, others [][]callWo
 		}
 		prog := path.Base(words[0].Value)
 		rest := words[1:]
+		if next, ok := commandTextReadings(prog, rest); ok {
+			// ssh, gdb and make carry their command as text:
+			// the reading is that command, and several explicit
+			// commands contribute one reading each.
+			all = slices.Concat(all[:len(all)-len(words)], next[0])
+			words = next[0]
+			others = append(others, next[1:]...)
+			continue
+		}
 		if !isCommandWrapperName(prog) {
 			return wrappedCommand{prog: prog, rest: rest}, others, truncated
 		}
