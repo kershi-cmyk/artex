@@ -1540,7 +1540,11 @@ func readingMutatesHTTP(r wrappedCommand, shallow string, stmt *syntax.Stmt, dep
 		payload, ok = extractEvalPayload(r.prog, r.rest)
 	}
 	if ok {
-		if _, mutating, _, parsed, _, _ := classifyShellCommand(payload, depth+1); parsed {
+		payloadDepth := depth + 1
+		if r.runnerShell {
+			payloadDepth = depth
+		}
+		if _, mutating, _, parsed, _, _ := classifyShellCommand(payload, payloadDepth); parsed {
 			return mutating
 		}
 		return textMatchesMutatingHTTP(payload)
@@ -1911,6 +1915,13 @@ func extractShellCommandText(toolName string, input json.RawMessage, renderedTex
 type wrappedCommand struct {
 	prog           string
 	rest, wrappers []callWord
+	// runnerShell reports that prog is the sh a runner reading supplied
+	// for its command text, not a shell the source wrote. Its payload
+	// is part of the same statement, so classifying it spends no
+	// nesting depth: a tmux at the depth boundary still reads as the
+	// command it runs, where the synthetic sh spent the last level
+	// and the payload was left unclassified.
+	runnerShell bool
 }
 
 // unwrapReadings returns every command the words may run. There is more than one
@@ -1935,7 +1946,10 @@ func unwrapReadings(words []callWord) (readings []wrappedCommand, incomplete boo
 // the other readings start from. truncated reports that more were left out.
 func unwrapWrapperWords(words []callWord) (cmd wrappedCommand, others [][]callWord, truncated bool) {
 	all := words
-	defer func() { cmd.wrappers = all[:len(all)-len(words)] }()
+	defer func() {
+		cmd.wrappers = all[:len(all)-len(words)]
+		cmd.runnerShell = len(words) > 0 && words[0].runnerShell
+	}()
 	for len(words) > 0 {
 		if !words[0].Literal {
 			if words[0].word != nil && len(words[0].word.Parts) == 1 {
@@ -1951,6 +1965,15 @@ func unwrapWrapperWords(words []callWord) (cmd wrappedCommand, others [][]callWo
 		}
 		prog := path.Base(words[0].Value)
 		rest := words[1:]
+		if next, ok := launcherCommandReadings(prog, rest); ok {
+			// tmux and bwrap run a command of their own shape:
+			// the reading is that command, and a chained tmux
+			// sequence contributes one reading per subcommand.
+			all = slices.Concat(all[:len(all)-len(words)], next[0])
+			words = next[0]
+			others = append(others, next[1:]...)
+			continue
+		}
 		if !isCommandWrapperName(prog) {
 			return wrappedCommand{prog: prog, rest: rest}, others, truncated
 		}
@@ -2941,7 +2964,15 @@ func classifyShellCommand(cmd string, depth int) (hosts []string, mutating bool,
 		}
 
 		if payload, payloadIdx, hasPayload := extractShellDashCParts(prog, rest); hasPayload {
-			subHosts, subMut, subSkipped, subOK, subSkippedOnly, subOther := classifyShellCommand(payload, depth+1)
+			// A runner reading supplies this sh for its command
+			// text, so the payload is part of this statement and
+			// spends no nesting depth. A shell the source wrote
+			// spends one level, as before.
+			payloadDepth := depth + 1
+			if readings[0].runnerShell {
+				payloadDepth = depth
+			}
+			subHosts, subMut, subSkipped, subOK, subSkippedOnly, subOther := classifyShellCommand(payload, payloadDepth)
 			if subOK {
 				if subMut {
 					mutating = true
