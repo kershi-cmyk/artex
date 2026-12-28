@@ -37,6 +37,7 @@ type callWord struct {
 	Literal    bool
 	AssignLike bool
 	envExpands bool         // env -S expands a ${NAME} in the word; Value keeps the reference
+	raw        bool         // split from raw command text on spaces, quotes kept: one shell word may span several
 	word       *syntax.Word // the parsed word; nil for a word the matcher made up
 }
 
