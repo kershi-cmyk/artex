@@ -386,9 +386,9 @@ func TestEnsureTaskConcurrentMCPWorkspaceSymlinkCannotRedirectExtraBind(t *testi
 	// confined to /workspace:rw with a read-only rootfs.
 	tc.cleanupMu.Lock()
 	tc.mcps = map[string]*mcpContainer{"tools": {}}
-	epoch := tc.mcpEpoch
+	admitted := tc.admissionSnapshot()
 	tc.cleanupMu.Unlock()
-	if _, err := b.ensureMCP(ctx, tc, "tools", tc.mcps["tools"], b.cfg.MCPProfiles["tools"], epoch); err != nil {
+	if _, err := b.ensureMCP(ctx, tc, "tools", tc.mcps["tools"], b.cfg.MCPProfiles["tools"], admitted); err != nil {
 		close(stopRacer)
 		wg.Wait()
 		t.Fatalf("ensureMCP: %v", err)
