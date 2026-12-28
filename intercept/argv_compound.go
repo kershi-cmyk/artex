@@ -33,11 +33,14 @@ const argvMaxSteps = 10000
 // NAME= prefix (for example FOO=1 or FOO=$(id)), so wrappers like env and sudo
 // can skip environment assignments without skipping arbitrary opaque tokens.
 type callWord struct {
-	Value      string
-	Literal    bool
-	AssignLike bool
-	envExpands bool         // env -S expands a ${NAME} in the word; Value keeps the reference
-	word       *syntax.Word // the parsed word; nil for a word the matcher made up
+	Value       string
+	Literal     bool
+	AssignLike  bool
+	envExpands  bool         // env -S expands a ${NAME} in the word; Value keeps the reference
+	runnerShell bool         // the word is the sh a runner reading supplied, not a shell in the source
+	rendered    bool         // the word is a whitespace fragment of rendered text, quotes still on
+	expands     bool         // a decoded rendered word holds a live expansion, not quoted text
+	word        *syntax.Word // the parsed word; nil for a word the matcher made up
 }
 
 // argvMatch is the result of matching a deny or ask argv rule.
