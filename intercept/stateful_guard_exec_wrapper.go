@@ -117,9 +117,11 @@ func mutatingThroughExecWrapper(cmd string) bool {
 // destinations the child classification decodes. A launcher child
 // (tmux send-keys hexadecimal bytes) names its host nowhere in the
 // command text, so the verdict alone would leave the mutation with
-// no host to baseline. Every segment and child is read, not just
-// until the first mutation, so a later child destination is not
-// dropped behind an earlier one.
+// no host to baseline, and a read-only child would leave the
+// completed read with no baseline to record. Hosts are therefore
+// kept whether or not the child mutates. Every segment and child
+// is read, not just until the first mutation, so a later child
+// destination is not dropped behind an earlier one.
 func execWrapperHTTPAction(cmd string) (hosts []string, mutating bool) {
 	for _, seg := range shellSegments(cmd) {
 		words := wrapperWords(seg)
@@ -140,9 +142,9 @@ func execWrapperHTTPAction(cmd string) (hosts []string, mutating bool) {
 			}
 			for _, child := range children {
 				childHosts, childMutating := childHTTPAction(child)
+				hosts = append(hosts, childHosts...)
 				if childMutating {
 					mutating = true
-					hosts = append(hosts, childHosts...)
 				}
 			}
 		}
@@ -492,9 +494,9 @@ func childHTTPAction(words []callWord) (hosts []string, mutating bool) {
 	}
 	for _, r := range readings {
 		readingHosts, readingMutating := childProgramHTTPAction(r, words)
+		hosts = append(hosts, readingHosts...)
 		if readingMutating {
 			mutating = true
-			hosts = append(hosts, readingHosts...)
 		}
 	}
 	return hosts, mutating
@@ -532,17 +534,18 @@ func childProgramHTTPAction(r wrappedCommand, words []callWord) (hosts []string,
 			if subHosts, mut, subSkipped, ok, _, _ := classifyShellCommand(payload, 1); ok {
 				if mut {
 					mutating = true
-					hosts = append(hosts, subHosts...)
-					if !subSkipped {
-						// The payload may be decoded
-						// text the command never spells
-						// out; a skipped invocation
-						// keeps the filtered child list
-						// as the verdict instead.
-						extractHostsFromText(payload, func(h string) {
-							hosts = append(hosts, h)
-						})
-					}
+				}
+				// Hosts are kept for a read-only payload too: it
+				// may be decoded text the command never spells
+				// out, and dropping its destination would leave
+				// the completed read with no baseline to record.
+				// A skipped invocation keeps the filtered child
+				// list as the verdict instead of the raw text.
+				hosts = append(hosts, subHosts...)
+				if !subSkipped {
+					extractHostsFromText(payload, func(h string) {
+						hosts = append(hosts, h)
+					})
 				}
 				// The parse is the verdict: a payload that
 				// only prints a request, echo curl -X POST
@@ -568,12 +571,12 @@ func childProgramHTTPAction(r wrappedCommand, words []callWord) (hosts []string,
 					if subHosts, mut, subSkipped, ok, _, _ := classifyShellCommand(inner, 1); ok {
 						if mut {
 							mutating = true
-							hosts = append(hosts, subHosts...)
-							if !subSkipped {
-								extractHostsFromText(inner, func(h string) {
-									hosts = append(hosts, h)
-								})
-							}
+						}
+						hosts = append(hosts, subHosts...)
+						if !subSkipped {
+							extractHostsFromText(inner, func(h string) {
+								hosts = append(hosts, h)
+							})
 						}
 					} else if textMatchesMutatingHTTP(inner) {
 						mutating = true
@@ -604,8 +607,10 @@ func childProgramHTTPAction(r wrappedCommand, words []callWord) (hosts []string,
 		}
 		child = strings.Join(text, " ")
 	}
-	if subHosts, mut, _, ok, _, _ := classifyShellCommand(child, 1); ok {
+	skipped := false
+	if subHosts, mut, subSkipped, ok, _, _ := classifyShellCommand(child, 1); ok {
 		mutating = mut
+		skipped = subSkipped
 		hosts = append(hosts, subHosts...)
 	} else if textMatchesMutatingHTTP(child) {
 		mutating = true
@@ -616,7 +621,12 @@ func childProgramHTTPAction(r wrappedCommand, words []callWord) (hosts []string,
 	if argvBodyOptionMutating(p, rest) {
 		mutating = true
 	}
-	if mutating {
+	// The child text names the destination of a read-only request
+	// as well as a mutating one, and a decoded child (send-keys
+	// hexadecimal bytes) names it nowhere else, so its hosts are
+	// kept either way. A skipped invocation (an offline preview)
+	// keeps the filtered list above instead, unless it mutates.
+	if mutating || !skipped {
 		extractHostsFromText(child, func(h string) {
 			hosts = append(hosts, h)
 		})
