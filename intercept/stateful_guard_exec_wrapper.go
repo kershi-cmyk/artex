@@ -427,34 +427,41 @@ func childMutatesHTTP(words []callWord) bool {
 	}
 	readings, incomplete = unwrapReadings(words)
 	return incomplete || slices.ContainsFunc(readings, func(r wrappedCommand) bool {
-		// A command-text program (ssh, gdb, make) converts to the
-		// sh -c line it runs, which the original words never spell
-		// out, so classify that payload rather than searching the
-		// child words for a -c they do not carry.
-		if payload, ok := extractShellDashCPayload(r.prog, r.rest); ok {
-			if _, mut, _, parsed, _, _ := classifyShellCommand(payload, 1); parsed {
-				if mut {
-					return true
-				}
-				// The one shape the parse cannot read is a
-				// payload that is a single quoted word, how a
-				// quoted remote command arrives here after the
-				// word splitter: it parses as one command name
-				// with spaces. Read the quoted text as the
-				// command line the program runs, so a quoted
-				// POST counts and a quoted echo does not.
-				if inner, quoted := unquotedCommandText(payload); quoted {
-					if _, mut, _, parsed, _, _ := classifyShellCommand(inner, 1); parsed {
-						if mut {
-							return true
-						}
-					} else if textMatchesMutatingHTTP(inner) {
+		if r.commandText {
+			// A command-text program (ssh, gdb, make) converts
+			// to the command it runs, which the original words
+			// never spell out, so judge that reading in its
+			// own context rather than searching the child words
+			// for a -c they do not carry. A printed request in
+			// one reading is not charged to another.
+			if payload, ok := extractShellDashCPayload(r.prog, r.rest); ok {
+				if _, mut, _, parsed, _, _ := classifyShellCommand(payload, 1); parsed {
+					if mut {
 						return true
 					}
+					// The one shape the parse cannot read
+					// is a payload that is a single quoted
+					// word, how a quoted remote command
+					// arrives here after the word
+					// splitter: it parses as one command
+					// name with spaces. Read the quoted
+					// text as the command line the program
+					// runs, so a quoted POST counts and a
+					// quoted echo does not.
+					if inner, quoted := unquotedCommandText(payload); quoted {
+						if _, mut, _, parsed, _, _ := classifyShellCommand(inner, 1); parsed {
+							return mut
+						}
+						return textMatchesMutatingHTTP(inner)
+					}
+					return false
 				}
-			} else if textMatchesMutatingHTTP(payload) {
-				return true
+				return textMatchesMutatingHTTP(payload)
 			}
+			if r.text == "" {
+				return false
+			}
+			return commandMatchesMutatingHTTP(r.prog, r.rest, r.text, nil, 1)
 		}
 		return childProgramMutatesHTTP(r.prog, words)
 	})
