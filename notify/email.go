@@ -297,8 +297,7 @@ func (r *smtpAuthReader) Read(p []byte) (int, error) {
 // transient transport interruptions, timeouts, and 4xx temporary server errors.
 func smtpAuthError(err error) error {
 	failure := fmt.Errorf("SMTP authentication failed: %w", err)
-	var reply *textproto.Error
-	if errors.As(err, &reply) {
+	if reply, ok := errors.AsType[*textproto.Error](err); ok {
 		if reply.Code >= 500 && reply.Code < 600 {
 			return Permanent(failure)
 		}
@@ -470,7 +469,7 @@ func buildEmailMessage(from string, to []string, m Message) (string, error) {
 	fmt.Fprintf(&b, "Message-ID: <%s@%s>\r\n", rand.Text(), messageIDDomain(from))
 	// A non-ASCII subject must be RFC 2047 encoded, otherwise clients display it
 	// as mojibake.
-	fmt.Fprintf(&b, "Subject: %s\r\n", mime.QEncoding.Encode("utf-8", htmlTitle(m)))
+	fmt.Fprintf(&b, "Subject: %s\r\n", mime.QEncoding.Encode("utf-8", markdownTitle(m)))
 	b.WriteString("MIME-Version: 1.0\r\n")
 	b.WriteString("Content-Type: text/html; charset=\"UTF-8\"\r\n")
 	b.WriteString("Content-Transfer-Encoding: base64\r\n")

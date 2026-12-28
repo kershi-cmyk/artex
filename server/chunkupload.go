@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -478,8 +479,7 @@ func (s *Server) chunkUploadPut(w http.ResponseWriter, r *http.Request) {
 	closeErr := out.Close()
 	if copyErr != nil {
 		_ = stageRoot.Remove(tmpName)
-		var maxErr *http.MaxBytesError
-		if errors.As(copyErr, &maxErr) {
+		if _, ok := errors.AsType[*http.MaxBytesError](copyErr); ok {
 			writeErr(w, http.StatusRequestEntityTooLarge, "chunk exceeds expected size")
 			return
 		}
@@ -545,9 +545,7 @@ func (s *Server) chunkUploadStatus(w http.ResponseWriter, r *http.Request) {
 				"completed": rc.completed,
 				"cancelled": rc.cancelled,
 			}
-			for k, v := range rc.payload {
-				resp[k] = v
-			}
+			maps.Copy(resp, rc.payload)
 			writeJSON(w, http.StatusOK, resp)
 			return
 		}
@@ -738,7 +736,7 @@ func (s *Server) chunkUploadComplete(w http.ResponseWriter, r *http.Request) {
 		if chunkBeforeFinalizeHook != nil {
 			chunkBeforeFinalizeHook()
 		}
-		for attempt := 0; attempt < 16; attempt++ {
+		for range 16 {
 			_, finalName, err = uniqueRootUploadPath(uploadsRoot, ".", sess.filename)
 			if err != nil {
 				break
@@ -897,7 +895,7 @@ func (s *Server) chunkUploadCancel(w http.ResponseWriter, r *http.Request) {
 
 func createExclusiveTempFile(parentRoot *os.Root, perm os.FileMode) (string, *os.File, os.FileInfo, error) {
 	var rnd [12]byte
-	for attempt := 0; attempt < 16; attempt++ {
+	for range 16 {
 		if _, err := rand.Read(rnd[:]); err != nil {
 			return "", nil, nil, err
 		}

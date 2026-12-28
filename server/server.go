@@ -31,6 +31,7 @@ import (
 	"github.com/Autumn-27/artex/archivestore"
 	"github.com/Autumn-27/artex/cvss"
 	"github.com/Autumn-27/artex/db"
+	pgdb "github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/llmpolicy"
@@ -495,9 +496,7 @@ func (s *Server) scheduleActivityReplayRetryWith(tasks []*Task, attempts int, de
 	if len(tasks) == 0 || attempts <= 0 {
 		return
 	}
-	s.startupWG.Add(1)
-	go func() {
-		defer s.startupWG.Done()
+	s.startupWG.Go(func() {
 		pending := append([]*Task(nil), tasks...)
 		for attempt := 1; attempt <= attempts && len(pending) > 0; attempt++ {
 			select {
@@ -523,7 +522,7 @@ func (s *Server) scheduleActivityReplayRetryWith(tasks []*Task, attempts int, de
 		if len(pending) > 0 {
 			log.Printf("[activity] %d task outboxes still queued after %d background retries; they replay on the next start", len(pending), attempts)
 		}
-	}()
+	})
 }
 
 func (s *Server) restoreTaskRuntimes() {
@@ -560,7 +559,7 @@ func (s *Server) restoreTaskRuntimes() {
 		}
 		// Task-level timeout: start a deadline coordinator for every non-terminal task with a timeout, independent of the planner/worker
 		// loop — inactive tasks also get wrapped up on time after a restart (an already-passed deadline runs the wrap-up sequence immediately).
-		if !isTerminalStatus(lifecycle.Status) {
+		if !pgdb.IsTerminal(lifecycle.Status) {
 			s.engine.startDeadlineCoordinator(s.ctx, t)
 		}
 	}
@@ -571,7 +570,7 @@ func (s *Server) restoreTaskRuntimes() {
 	// FIFO. Paused loops remain idle; queued tasks are admitted below as slots allow.
 	for _, t := range m.List() {
 		lifecycle := t.lifecycleSnapshot()
-		if !lifecycle.Queued && !isTerminalStatus(lifecycle.Status) {
+		if !lifecycle.Queued && !pgdb.IsTerminal(lifecycle.Status) {
 			s.engine.Run(s.ctx, t)
 		}
 	}
@@ -1702,7 +1701,7 @@ func (s *Server) resolvedTaskStatus(t *Task) string {
 	}
 	lifecycle := t.lifecycleSnapshot()
 	switch {
-	case isTerminalStatus(lifecycle.Status):
+	case pgdb.IsTerminal(lifecycle.Status):
 		return lifecycle.Status
 	case lifecycle.Queued:
 		return "queued"
@@ -4897,8 +4896,7 @@ func (s *Server) replayTraffic(w http.ResponseWriter, r *http.Request) {
 		ApplyRules bool                   `json:"apply_rules"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			writeErr(w, 413, "replay request too large")
 			return
 		}
@@ -5818,7 +5816,7 @@ func (s *Server) finishTaskChat(taskID string, cancel context.CancelCauseFunc) {
 	s.clearPausedSandboxSeen(taskID)
 	s.chatMu.Unlock()
 	if s.m != nil {
-		if t, ok := s.m.Task(taskID); ok && isTerminalStatus(t.lifecycleSnapshot().Status) {
+		if t, ok := s.m.Task(taskID); ok && pgdb.IsTerminal(t.lifecycleSnapshot().Status) {
 			s.releaseFinishedTaskSandbox(taskID)
 		}
 	}
@@ -6050,7 +6048,7 @@ func (s *Server) extendTaskHandler(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, fmt.Sprintf("seconds must be between 1 and %d", maxExtendTaskSeconds))
 		return
 	}
-	if isTerminalStatus(s.resolvedTaskStatus(t)) {
+	if pgdb.IsTerminal(s.resolvedTaskStatus(t)) {
 		writeErr(w, 409, "cannot extend a terminal task")
 		return
 	}
@@ -6099,10 +6097,7 @@ func (s *Server) extendTaskHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	var remS int64
 	if dlUnix > 0 {
-		remS = dlUnix - time.Now().Unix()
-		if remS < 0 {
-			remS = 0
-		}
+		remS = max(dlUnix-time.Now().Unix(), 0)
 	}
 	t.Notify()
 	writeJSON(w, 200, map[string]any{
@@ -6124,7 +6119,7 @@ func (s *Server) clearTaskTimeoutHandler(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 404, "task not found")
 		return
 	}
-	if isTerminalStatus(s.resolvedTaskStatus(t)) {
+	if pgdb.IsTerminal(s.resolvedTaskStatus(t)) {
 		writeErr(w, 409, "cannot remove the time limit of a terminal task")
 		return
 	}
