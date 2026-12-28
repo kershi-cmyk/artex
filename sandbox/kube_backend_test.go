@@ -761,10 +761,24 @@ func TestKubeFailedSetupLeavesNothing(t *testing.T) {
 }
 
 func TestKubeQueuedExecDoesNotResurrectDeletedTask(t *testing.T) {
+	testKubeQueuedExec(t, false)
+}
+
+func TestKubeQueuedExecDoesNotRestartStoppedHeavyTask(t *testing.T) {
+	testKubeQueuedExec(t, true)
+}
+
+func testKubeQueuedExec(t *testing.T, heavy bool) {
 	f, srv := newFakeKubeAPI(t)
-	b := newTestKubeBackend(t, f, srv)
+	b := newTestKubeBackend(t, f, srv, func(c *KubeConfig) { c.WorkerHeavyMemoryMiB = 6144 })
 	ctx := context.Background()
-	if _, err := b.Exec(ctx, "t1", execReq("true")); err != nil {
+	req := execReq("true")
+	stop, remaining := b.Delete, 0
+	if heavy {
+		req.WorkerMemoryProfile = "heavy"
+		stop, remaining = b.Kill, 1 // preserve the proxy
+	}
+	if _, err := b.Exec(ctx, "t1", req); err != nil {
 		t.Fatal(err)
 	}
 	refs := func() int {
@@ -783,30 +797,33 @@ func TestKubeQueuedExecDoesNotResurrectDeletedTask(t *testing.T) {
 			}
 		}
 	}
-	// Deleted pods stay visible (terminating) for a while, so Delete holds the
+	// Deleted pods stay visible (terminating) for a while, so the stop holds the
 	// task lock long enough for an exec to queue behind it.
 	f.mu.Lock()
 	f.podLinger = 5
+	if heavy {
+		f.execFn = func(string, []string) (string, string, int) { return "", "survivors", 1 }
+	}
 	f.mu.Unlock()
 	delErr, execErr := make(chan error, 1), make(chan error, 1)
-	go func() { delErr <- b.Delete(ctx, "t1") }()
+	go func() { delErr <- stop(ctx, "t1") }()
 	waitRefs(1)
 	go func() {
-		_, err := b.Exec(ctx, "t1", execReq("true"))
+		_, err := b.Exec(ctx, "t1", req)
 		execErr <- err
 	}()
 	waitRefs(2)
 	if err := <-delErr; err != nil {
 		t.Fatal(err)
 	}
-	if err := <-execErr; !errors.Is(err, ErrNotFound) || f.count("pods") != 0 {
-		t.Fatalf("exec queued behind Delete = %v, pods %d", err, f.count("pods"))
+	if err := <-execErr; !errors.Is(err, ErrNotFound) || f.count("pods") != remaining {
+		t.Fatalf("exec queued behind stop = %v, pods %d", err, f.count("pods"))
 	}
-	// A new exec after the Delete starts the task again.
+	// A new exec after the stop starts the task again.
 	f.mu.Lock()
-	f.podLinger = 0
+	f.podLinger, f.execFn = 0, nil
 	f.mu.Unlock()
-	if _, err := b.Exec(ctx, "t1", execReq("true")); err != nil {
+	if _, err := b.Exec(ctx, "t1", req); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.Delete(ctx, "t1"); err != nil {
@@ -1250,5 +1267,14 @@ func TestKubePolicyRefusalWithCleanupFailureIsAnOutage(t *testing.T) {
 	}
 	if errors.Is(err, ErrWorkerPolicy) {
 		t.Fatalf("a cleanup failure must not be classified as a policy refusal: %v", err)
+	}
+	if err := b.Kill(t.Context(), "t1"); err == nil || errors.Is(err, ErrNotFound) {
+		t.Fatalf("cleanup failure with a remaining worker reported a safe stop: %v", err)
+	}
+	f.mu.Lock()
+	clear(f.failDelete)
+	f.mu.Unlock()
+	if err := b.Kill(t.Context(), "t1"); err != nil || f.count("pods") != 0 || b.getTask("t1") != nil {
+		t.Fatalf("cleanup did not recover after the API returned: %v", err)
 	}
 }
