@@ -135,12 +135,14 @@ func (c emailChannel) Send(ctx context.Context, cfg map[string]any, m Message) (
 		}
 	}
 	// The envelope sender is the bare address; the display name stays in the header.
-	if err := client.Mail(sender.Address); err != nil {
-		return 0, smtpStageError(fmt.Sprintf("sender %s rejected", sender.Address), err)
+	envelopeFrom := addrSpec(sender)
+	if err := client.Mail(envelopeFrom); err != nil {
+		return 0, smtpStageError(fmt.Sprintf("sender %s rejected", envelopeFrom), err)
 	}
 	for _, rcpt := range recipients {
-		if err := client.Rcpt(rcpt.Address); err != nil {
-			return 0, smtpStageError(fmt.Sprintf("recipient %s rejected", rcpt.Address), err)
+		envelope := addrSpec(rcpt)
+		if err := client.Rcpt(envelope); err != nil {
+			return 0, smtpStageError(fmt.Sprintf("recipient %s rejected", envelope), err)
 		}
 	}
 	if err := sendSMTPData(client, msg); err != nil {
@@ -534,9 +536,21 @@ func parseRecipients(to []string) ([]*mail.Address, error) {
 
 func formatAddress(addr *mail.Address) string {
 	if addr.Name == "" {
-		return addr.Address
+		return addrSpec(addr)
 	}
 	return addr.String()
+}
+
+// addrSpec renders the bare address for the SMTP envelope and for a header
+// without a display name. net/mail.ParseAddress unquotes a quoted local-part
+// (`"team reports"@example.test` parses to Address `team reports@example.test`),
+// so addr.Address alone would serialize it unquoted and invalid. String() on a
+// name-less copy re-quotes the local-part when RFC 5322 requires it and wraps
+// the result in angle brackets, which are stripped here.
+func addrSpec(addr *mail.Address) string {
+	bare := *addr
+	bare.Name = ""
+	return strings.TrimSuffix(strings.TrimPrefix(bare.String(), "<"), ">")
 }
 
 // hasLineBreak reports whether s contains CR or LF.
